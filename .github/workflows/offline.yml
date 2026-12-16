@@ -1,0 +1,35 @@
+name: Offline archives
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/offline.yml]
+permissions:
+  contents: write
+  packages: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: iamLV/vista-harbor-images
+    steps:
+      - name: Export tested images
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            tags=()
+            for tag in vista-v332-runtime:20261207 vista-v332-agent-base:20261207 kairo-opencode-reference:1.0.0; do
+              image="ghcr.io/iamlv/$tag"
+              src="$image-$arch-22ec37cbf40ecd8af4e881f152a9101206cb6352"
+              docker pull --platform linux/$arch "$src"
+              docker tag "$src" "$image"
+              docker tag "$src" "$tag"
+              tags+=("$image" "$tag")
+            done
+            docker save "${tags[@]}" | gzip -1 > "browser-linux-$arch.tar.gz"
+            gzip -t "browser-linux-$arch.tar.gz"
+          done
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release create browser-20261216 --target "$GITHUB_SHA" --title "Linux browser images (amd64, arm64)" --notes 'Download the archive for your architecture. Check SHA256SUMS and use docker load -i on the compressed archive. Includes all three GHCR tags and legacy local names.' *.tar.gz SHA256SUMS
