@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Record a short WebM clip of a preview page (view-only observe helper).
+
+Usage:
+  kairo-clip <url> <out.webm> [seconds]
+
+The URL is only a page identifier of the form http://127.0.0.1:8787/...
+This tool talks to a Unix observe socket and receives WebM pixels. It cannot
+and does not return HTML/CSS/JS source.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import socket
+import sys
+import time
+from kairo_media import extract_frames
+from urllib.parse import urlencode, urlparse, urlunsplit
+
+SOCK = os.environ.get("KAIRO_OBSERVE_SOCK", "/run/kairo-observe/observe.sock")
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 60.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"kairo-clip: ERROR: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="kairo-clip", description="Short video capture of a preview page (view-only)")
+    ap.add_argument("url", help="page identifier, e.g. http://127.0.0.1:8787/")
+    ap.add_argument("out", help="output .webm path (preferred)")
+    ap.add_argument("seconds", nargs="?", type=float, default=8.0, help="record length (default 8; includes full home intro)")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--wait-ms", type=int, default=0, help="settle before recording")
+    ap.add_argument("--height", type=int, default=800)
+    ap.add_argument("--actions", default="[]", help='JSON coordinate actions: click, hover, scroll, fill, press, wait; optional at_ms during clips')
+    ap.add_argument("--allow-404", action="store_true", help="explicitly observe the custom unknown-route page")
+    ap.add_argument("--timeout-ms", type=int, default=45000)
+    args = ap.parse_args()
+
+    if not args.url.startswith(("http://", "https://")):
+        die("url must start with http:// or https:// (use http://127.0.0.1:8787/...)")
+    try:
+        parsed_actions = json.loads(args.actions)
+        if not isinstance(parsed_actions, list):
+            raise ValueError("actions must be a JSON list")
+    except ValueError as e:
+        die(str(e))
+    u = urlparse(args.url)
+    host = (u.hostname or "").lower()
+    if u.scheme != "http" or u.username or u.password or host not in {"127.0.0.1", "localhost"} or (u.port not in {None, 8787}):
+        die("only http://127.0.0.1:8787/ page identifiers are allowed (no internet, no other hosts)")
+    if args.seconds <= 0 or args.seconds > 30:
+        die("seconds must be in (0, 30]")
+    deadline = time.time() + 30.0
+    while not os.path.exists(SOCK):
+        if time.time() >= deadline:
+            die(f"observe socket missing: {SOCK}. The preview is view-only and is not bound on the agent network.")
+        time.sleep(0.25)
+
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    if out.lower().endswith(".mp4"):
+        print("kairo-clip: WARNING: observer records WebM; writing WebM bytes to .mp4 path. Prefer .webm.", file=sys.stderr)
+
+    qs = urlencode({
+        "path": urlunsplit(("", "", u.path or "/", u.query, u.fragment)),
+        "actions": args.actions,
+        "allow_404": int(args.allow_404),
+        "width": args.width,
+        "height": args.height,
+        "seconds": args.seconds,
+        "wait_ms": args.wait_ms,
+        "timeout_ms": args.timeout_ms,
+    })
+    timeout = max(180.0, (args.timeout_ms / 1000.0) + args.seconds + 90.0)
+    conn = UnixHTTPConnection(SOCK, timeout=timeout)
+    try:
+        conn.request("GET", "/clip?" + qs)
+        resp = conn.getresponse()
+        data = resp.read()
+    except OSError as e:
+        die(f"observe socket call failed: {e}")
+    finally:
+        conn.close()
+
+    if resp.status != 200:
+        die(f"observe /clip failed HTTP {resp.status}: {data[:400]!r}")
+    if "video/webm" not in (resp.getheader("Content-Type") or "") or not data.startswith(b"\x1a\x45\xdf\xa3"):
+        die("observer did not return a WebM")
+    if len(data) < 1024:
+        die(f"output suspiciously small ({len(data)} bytes)")
+    with open(out, "wb") as f:
+        f.write(data)
+    print(f"kairo-clip: wrote {out} ({len(data)} bytes) seconds={args.seconds} viewport={args.width}x{args.height}")
+    extract_frames(out)
+
+
+if __name__ == "__main__":
+    main()

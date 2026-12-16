@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Capture a viewport PNG of a preview page (view-only observe helper).
+
+Usage:
+  kairo-shot <url> <out.png> [--full-page] [--width 1280] [--height 800] [--wait-ms 7500]
+
+The URL is only a page identifier of the form http://127.0.0.1:8787/...
+This tool talks to a Unix observe socket and receives PNG pixels. It cannot
+and does not return HTML/CSS/JS source. The real preview site is not
+reachable on the agent's network.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import socket
+import sys
+import time
+from kairo_media import split_image
+from urllib.parse import urlencode, urlparse, urlunsplit
+
+SOCK = os.environ.get("KAIRO_OBSERVE_SOCK", "/run/kairo-observe/observe.sock")
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 60.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"kairo-shot: ERROR: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="kairo-shot", description="Screenshot a preview page to PNG (view-only)")
+    ap.add_argument("url", help="page identifier, e.g. http://127.0.0.1:8787/pricing")
+    ap.add_argument("out", help="output .png path")
+    ap.add_argument("--full-page", action="store_true", help="capture the complete page, including lazy images")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=800)
+    ap.add_argument("--wait-ms", type=int, default=None, help="settle time; default home 7500ms, other pages 1800ms")
+    ap.add_argument("--actions", default="[]", help='JSON coordinate actions: click, hover, scroll, fill, press, wait; optional at_ms during clips')
+    ap.add_argument("--allow-404", action="store_true", help="explicitly observe the custom unknown-route page")
+    ap.add_argument("--timeout-ms", type=int, default=45000)
+    args = ap.parse_args()
+
+    if not args.url.startswith(("http://", "https://")):
+        die("url must start with http:// or https:// (use http://127.0.0.1:8787/...)")
+    try:
+        parsed_actions = json.loads(args.actions)
+        if not isinstance(parsed_actions, list):
+            raise ValueError("actions must be a JSON list")
+    except ValueError as e:
+        die(str(e))
+    u = urlparse(args.url)
+    host = (u.hostname or "").lower()
+    if u.scheme != "http" or u.username or u.password or host not in {"127.0.0.1", "localhost"} or (u.port not in {None, 8787}):
+        die("only http://127.0.0.1:8787/ page identifiers are allowed (no internet, no other hosts)")
+
+    deadline = time.time() + 30.0
+    while not os.path.exists(SOCK):
+        if time.time() >= deadline:
+            die(f"observe socket missing: {SOCK}. The preview is view-only and is not bound on the agent network.")
+        time.sleep(0.25)
+
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+
+    qs = urlencode({
+        "path": urlunsplit(("", "", u.path or "/", u.query, u.fragment)),
+        "actions": args.actions,
+        "allow_404": int(args.allow_404),
+        "width": args.width,
+        "height": args.height,
+        "wait_ms": args.wait_ms if args.wait_ms is not None else (7500 if u.path in {"", "/", "/index.html"} else 1800),
+        "full_page": int(args.full_page),
+        "timeout_ms": args.timeout_ms,
+    })
+    timeout = max(180.0, (args.timeout_ms / 1000.0) + 90.0)
+    conn = UnixHTTPConnection(SOCK, timeout=timeout)
+    try:
+        conn.request("GET", "/shot?" + qs)
+        resp = conn.getresponse()
+        data = resp.read()
+    except OSError as e:
+        die(f"observe socket call failed: {e}")
+    finally:
+        conn.close()
+
+    if resp.status != 200:
+        die(f"observe /shot failed HTTP {resp.status}: {data[:400]!r}")
+    ctype = resp.getheader("Content-Type") or ""
+    if "image/png" not in ctype.lower() or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        die(f"observer did not return a PNG (content-type={ctype!r})")
+    if len(data) < 1024:
+        die(f"output suspiciously small ({len(data)} bytes)")
+    with open(out, "wb") as f:
+        f.write(data)
+    print(f"kairo-shot: wrote {out} ({len(data)} bytes) viewport={args.width}x{args.height}")
+    if args.full_page:
+        split_image(out, args.height)
+    print("The file is not yet a model image input. Open it/its tiles with OpenCode read.")
+
+
+if __name__ == "__main__":
+    main()

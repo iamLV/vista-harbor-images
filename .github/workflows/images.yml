@@ -1,0 +1,53 @@
+name: Public browser images
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  packages: write
+env:
+  REG: ghcr.io/iamlv
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          for target in runtime agent; do
+            docker build --label org.opencontainers.image.source=https://github.com/iamLV/vista-harbor-images --target "$target" -t "$target" .
+            docker run --rm --network none "$target" python3 -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(); print(b.version); assert b.version=='130.0.6723.31'; b.close(); p.stop()"
+          done
+          docker run --rm --network none agent sh -ec 'test "$(id -un)" = ubuntu && test -x /usr/local/bin/kairo-shot && test -w /app/input'
+      - name: Push architecture images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in vista-v332-runtime:20261207 vista-v332-agent-base:20261207 kairo-opencode-reference:1.0.0; do
+            target=runtime
+            if [[ "$tag" == *agent* ]]; then target=agent; fi
+            dest="$REG/$tag-${{ matrix.arch }}-$GITHUB_SHA"
+            docker tag "$target" "$dest"
+            docker push "$dest"
+          done
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in vista-v332-runtime:20261207 vista-v332-agent-base:20261207 kairo-opencode-reference:1.0.0; do
+            docker buildx imagetools create -t "$REG/$tag" "$REG/$tag-amd64-$GITHUB_SHA" "$REG/$tag-arm64-$GITHUB_SHA"
+            docker buildx imagetools inspect "$REG/$tag"
+          done

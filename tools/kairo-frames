@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Extract timestamped PNG frames and contact sheets from a local clip."""
+import argparse
+from kairo_media import extract_frames
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('video')
+parser.add_argument('--fps', type=float, default=2)
+args = parser.parse_args()
+if not 0 < args.fps <= 12:
+    parser.error('--fps must be in (0, 12]')
+extract_frames(args.video, args.fps)

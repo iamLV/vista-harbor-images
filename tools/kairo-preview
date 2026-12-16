@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Render your own candidate site. Its HTTP server exists only for this command."""
+import argparse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright
+from kairo_media import extract_frames, split_image
+
+
+class CandidateHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        custom = Path(self.directory) / '404.html'
+        if code == 404 and custom.is_file():
+            body = custom.read_bytes()
+            self.send_response(404)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            super().send_error(code, message, explain)
+
+
+def action(page, value):
+    kind = value['action']
+    if kind in ('click', 'fill', 'hover'):
+        if kind == 'hover':
+            page.mouse.move(value['x'], value['y'])
+        else:
+            page.mouse.click(value['x'], value['y'])
+            if kind == 'fill':
+                page.keyboard.press('ControlOrMeta+A')
+                page.keyboard.insert_text(value['text'])
+    elif kind == 'scroll':
+        page.mouse.wheel(value.get('dx', 0), value['dy'])
+    elif kind == 'press':
+        page.keyboard.press(value['key'])
+    elif kind == 'wait':
+        page.wait_for_timeout(value['ms'])
+    else:
+        raise ValueError('Unsupported action: ' + kind)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('path', help='candidate route, e.g. /pricing/ (not the reference URL)')
+    parser.add_argument('out', help='PNG output, or WebM with --seconds')
+    parser.add_argument('--root', default='/app/input')
+    parser.add_argument('--width', type=int, default=1280)
+    parser.add_argument('--height', type=int, default=800)
+    parser.add_argument('--wait-ms', type=int, default=None)
+    parser.add_argument('--full-page', action='store_true')
+    parser.add_argument('--actions', default='[]')
+    parser.add_argument('--seconds', type=float, default=0)
+    parser.add_argument('--allow-404', action='store_true')
+    args = parser.parse_args()
+    if urlparse(args.path).scheme or not args.path.startswith('/') or args.path.startswith('//'):
+        parser.error('Use a candidate route such as /pricing/, not a reference URL')
+    if not 0 <= args.seconds <= 30:
+        parser.error('--seconds must be in [0, 30]')
+    actions = json.loads(args.actions)
+    target = Path(args.out).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), partial(CandidateHandler, directory=str(Path(args.root).resolve())))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f'http://127.0.0.1:{server.server_port}'
+    errors = []
+    try:
+        with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=['--no-sandbox', '--disable-dev-shm-usage'])
+            options = {'viewport': {'width': args.width, 'height': args.height}, 'device_scale_factor': 1}
+            if args.seconds:
+                options.update(record_video_dir=temp, record_video_size=options['viewport'])
+            context = browser.new_context(**options)
+            def route_request(route):
+                if route.request.url.startswith(origin + '/'):
+                    route.continue_()
+                else:
+                    errors.append('External request: ' + route.request.url)
+                    route.abort()
+            context.route('http://**/*', route_request)
+            context.route('https://**/*', route_request)
+            page = context.new_page()
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.on('response', lambda response: errors.append(f'HTTP {response.status}: {response.url}')
+                    if response.status >= 400 and not (args.allow_404 and response.status == 404 and response.request.is_navigation_request()) else None)
+            page.on('requestfailed', lambda request: errors.append(f'{request.failure}: {request.url}')
+                    if 'ERR_ABORTED' not in (request.failure or '') else None)
+            page.goto(origin + args.path, wait_until='load')
+            wait_ms = args.wait_ms if args.wait_ms is not None else (0 if args.seconds else (7500 if args.path == '/' else 1800))
+            page.wait_for_timeout(wait_ms)
+            for value in actions:
+                if 'at_ms' not in value:
+                    action(page, value)
+            if args.seconds:
+                started = time.monotonic()
+                for value in actions:
+                    if 'at_ms' in value:
+                        page.wait_for_timeout(max(0, value['at_ms'] - (time.monotonic() - started) * 1000))
+                        action(page, value)
+                page.wait_for_timeout(max(0, args.seconds * 1000 - (time.monotonic() - started) * 1000))
+                video = page.video
+                context.close()
+                subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-sseof', str(-args.seconds),
+                                '-i', str(video.path()), '-t', str(args.seconds), '-an', '-c:v', 'libvpx',
+                                '-y', str(target)], check=True)
+                extract_frames(target)
+            else:
+                if args.full_page:
+                    size = page.evaluate('document.documentElement.scrollHeight')
+                    for y in range(0, min(size, 30000), args.height):
+                        page.evaluate('y => scrollTo(0, y)', y)
+                        page.wait_for_timeout(120)
+                    page.evaluate('scrollTo(0, 0)')
+                    page.wait_for_timeout(300)
+                page.screenshot(path=str(target), full_page=args.full_page)
+                split_image(target, args.height)
+                context.close()
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    report = {'path': args.path, 'output': str(target), 'errors': errors, 'passed': not errors}
+    target.with_suffix(target.suffix + '.json').write_text(json.dumps(report, indent=2))
+    print(json.dumps(report))
+    raise SystemExit(0 if not errors else 1)
+
+
+if __name__ == '__main__':
+    main()
